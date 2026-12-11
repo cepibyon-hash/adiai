@@ -1,0 +1,77 @@
+
+name: Build ChessFloat AI APK v2
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'ChessFloatAI-Android-Project.zip'
+      - '.github/workflows/build-apk.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK and NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+
+      - name: Extract project
+        run: |
+          unzip -q ChessFloatAI-Android-Project.zip -d .
+          test -f ChessFloatAI/app/build.gradle.kts
+          test -f ChessFloatAI/app/src/main/java/id/chessfloat/ai/AutoScanService.kt
+
+      - name: Fetch board recognition pipeline
+        run: |
+          git clone --depth 1 https://github.com/shivanshbtr/Let-It-Chessify-apk.git vision
+          mkdir -p ChessFloatAI/app/src/main/java/com/letitchessify/offline
+          mkdir -p ChessFloatAI/app/src/main/assets/models
+          cp vision/android/app/src/main/java/com/letitchessify/offline/*.kt ChessFloatAI/app/src/main/java/com/letitchessify/offline/
+          cp vision/android/app/src/main/assets/models/synthetic_classifier.onnx ChessFloatAI/app/src/main/assets/models/
+          cp vision/android/app/src/main/assets/models/synthetic_label_map.json ChessFloatAI/app/src/main/assets/models/
+
+      - name: Build Stockfish
+        working-directory: ChessFloatAI
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          bash scripts/build-stockfish.sh
+
+      - name: Build APK
+        working-directory: ChessFloatAI
+        run: gradle --no-daemon assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChessFloatAI-v2-debug-apk
+          path: ChessFloatAI/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
+          

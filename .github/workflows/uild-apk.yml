@@ -1,0 +1,143 @@
+name: Build ChessFloat AI APK v2
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - ChessFloatAI-Android-Project.zip
+      - .github/workflows/build-apk.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chessfloat-ai-v2-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out ChessFloat AI project
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK and NDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+
+      - name: Extract Android project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s ChessFloatAI-Android-Project.zip
+          unzip -q ChessFloatAI-Android-Project.zip -d .
+          test -f ChessFloatAI/settings.gradle.kts
+          test -f ChessFloatAI/build.gradle.kts
+          test -f ChessFloatAI/app/build.gradle.kts
+          test -f ChessFloatAI/app/src/main/java/id/chessfloat/ai/AutoScanService.kt
+          test -f ChessFloatAI/app/src/main/java/id/chessfloat/ai/overlay/FloatingAnalysisService.kt
+          test -f ChessFloatAI/scripts/build-stockfish.sh
+
+      - name: Fetch pinned board-recognition source
+        shell: bash
+        run: |
+          set -euo pipefail
+          VISION_SHA="914d6f83cfaf76c2657965c83b96f3d9572ed65c"
+          VISION_DIR="$RUNNER_TEMP/let-it-chessify"
+          mkdir -p "$VISION_DIR"
+          git -C "$VISION_DIR" init
+          git -C "$VISION_DIR" remote add origin https://github.com/shivanshbtr/Let-It-Chessify-apk.git
+          git -C "$VISION_DIR" fetch --depth 1 origin "$VISION_SHA"
+          git -C "$VISION_DIR" sparse-checkout init --cone
+          git -C "$VISION_DIR" sparse-checkout set \
+            android/app/src/main/java/com/letitchessify/offline \
+            android/app/src/main/assets/models
+          git -C "$VISION_DIR" checkout --detach FETCH_HEAD
+
+          DEST="ChessFloatAI/app/src/main/java/com/letitchessify/offline"
+          MODELS="ChessFloatAI/app/src/main/assets/models"
+          mkdir -p "$DEST" "$MODELS" ChessFloatAI/docs
+
+          for source in "$VISION_DIR"/android/app/src/main/java/com/letitchessify/offline/*.kt; do
+            filename="$(basename "$source")"
+            case "$filename" in
+              ChessOfflinePlugin.kt|StockfishEngine.kt) continue ;;
+            esac
+            cp "$source" "$DEST/"
+          done
+
+          # The digital-board pipeline uses the synthetic square classifier.
+          # Copy the optional external-data sidecar too if the upstream model has one.
+          cp "$VISION_DIR"/android/app/src/main/assets/models/synthetic_classifier.onnx "$MODELS/"
+          cp "$VISION_DIR"/android/app/src/main/assets/models/synthetic_label_map.json "$MODELS/"
+          if [[ -f "$VISION_DIR/android/app/src/main/assets/models/synthetic_classifier.onnx.data" ]]; then
+            cp "$VISION_DIR/android/app/src/main/assets/models/synthetic_classifier.onnx.data" "$MODELS/"
+          fi
+          git -C "$VISION_DIR" show "$VISION_SHA:LICENSE" > ChessFloatAI/docs/LET-IT-CHESSIFY-LICENSE
+
+          test -s "$MODELS/synthetic_classifier.onnx"
+          test -s "$MODELS/synthetic_label_map.json"
+          test -s "$DEST/ModelRunner.kt"
+          test -s "$DEST/ChessboardGridDetector.kt"
+          test -s "$DEST/Classifier.kt"
+          grep -q 'com.letitchessify.offline.ModelRunner' ChessFloatAI/app/src/main/java/id/chessfloat/ai/AutoScanService.kt
+
+      - name: Build Stockfish for Android ARM64
+        working-directory: ChessFloatAI
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          bash scripts/build-stockfish.sh
+          test -s app/src/main/jniLibs/arm64-v8a/libstockfish.so
+
+      - name: Build debug APK
+        working-directory: ChessFloatAI
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace assembleDebug
+
+      - name: Verify APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="ChessFloatAI/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          file "$APK"
+          ls -lh "$APK"
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChessFloatAI-v2-debug-apk
+          path: ChessFloatAI/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
